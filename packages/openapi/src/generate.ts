@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { TRPCPathSeparator } from '@trpc/server';
+import type { AnyTRPCRouter, TRPCPathSeparator } from '@trpc/server';
 import {
   getNameOfDeclaration,
   isCallExpression,
@@ -1730,19 +1730,6 @@ function getRouterErrorType(routerType: Type, checker: Checker): Type | null {
   return errorShapeType;
 }
 
-function extractErrorSchema(
-  routerType: Type,
-  checker: Checker,
-  schemaCtx: SchemaCtx,
-): SchemaObject | null {
-  const errorShapeType = getRouterErrorType(routerType, checker);
-  if (!errorShapeType) {
-    return null;
-  }
-
-  return typeToJsonSchema(errorShapeType, schemaCtx);
-}
-
 // ---------------------------------------------------------------------------
 // OpenAPI document builder
 // ---------------------------------------------------------------------------
@@ -2023,6 +2010,30 @@ export async function generateOpenAPIDocument(
     routerType = checker.getDeclaredTypeOfSymbol(routerSymbol);
   }
 
+  const router = await tryImportRouter(resolvedPath, exportName);
+  return generateOpenAPIDocumentFromType({
+    checker,
+    type: routerType,
+    errorShapeType: getRouterErrorType(routerType, checker),
+    router,
+    options,
+  });
+}
+
+export interface GenerateFromTypeInput {
+  checker: Checker;
+  type: Type;
+  symbol?: TsSymbol;
+  errorShapeType: Type | null;
+  router: AnyTRPCRouter | null;
+  options?: GenerateOptions;
+}
+
+export function generateOpenAPIDocumentFromType(
+  input: GenerateFromTypeInput,
+): Document {
+  const { checker, type, symbol, errorShapeType, router } = input;
+  const options = input.options ?? {};
   const schemaCtx: SchemaCtx = {
     checker,
     visited: new Set(),
@@ -2031,9 +2042,7 @@ export async function generateOpenAPIDocument(
     direction: 'output',
   };
 
-  // Try to dynamically import the router to extract schema descriptions
   const runtimeDescriptions = new Map<string, RuntimeDescriptions>();
-  const router = await tryImportRouter(resolvedPath, exportName);
   if (router) {
     collectRuntimeDescriptions(router, '', runtimeDescriptions);
   }
@@ -2048,11 +2057,19 @@ export async function generateOpenAPIDocument(
       typeToRef: createInputTypeToRef(schemaCtx.typeToRef, checker),
     },
     runtimeDescriptions,
-    routerErrorType: getRouterErrorType(routerType, checker),
+    routerErrorType: errorShapeType,
   };
-  walkType({ type: routerType, ctx: walkCtx, currentPath: '' });
+  walkType({
+    type,
+    ctx: walkCtx,
+    currentPath: symbol?.name ?? '',
+    symbol,
+    description: symbol ? getJsDocComment(symbol, checker) : undefined,
+  });
 
-  const errorSchema = extractErrorSchema(routerType, checker, schemaCtx);
+  const errorSchema = errorShapeType
+    ? typeToJsonSchema(errorShapeType, schemaCtx)
+    : null;
   const pathSeparator =
     options.pathSeparator ?? router?._def._config.pathSeparator ?? '.';
   return buildOpenAPIDocument(
